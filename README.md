@@ -32,6 +32,8 @@ So three failures are not retried at all, and one of them is not even reported a
 
 That last one is the expensive one: an unhandled `JSONDecodeError` from a library call is not something a merchant's error handler expects, and a retry never happens because the exception is raised before the status is examined.
 
+Razorpay's own API docs publish idempotent refund requests so a merchant can retry one safely (https://razorpay.com/docs/api/refunds/ - "Create a Normal Refund (Idempotent Request) ... Retry or send the same normal refund request multiple times safely by creating a normal refund idempotency request."). A retry is only useful if the client retries the statuses that happen when a gateway is failing.
+
 ## Evidence
 
 `repro.py` drives the real client with a fake session that returns the queued responses, so the behaviour is reproduced without credentials or a live account. Same run, twice:
