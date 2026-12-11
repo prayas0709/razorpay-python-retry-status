@@ -3,7 +3,7 @@
 The first three tests describe what razorpay-python does today; they pass on an
 unpatched install and are the reproduction. The rest describe the fix.
 
-    pip install razorpay==1.4.3 pytest
+    pip install razorpay==2.0.1 pytest
     pytest -q test_retry_status.py
 """
 

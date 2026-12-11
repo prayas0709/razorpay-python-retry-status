@@ -1,6 +1,6 @@
 """Shows what razorpay-python does with transient HTTP failures, before and after the patch.
 
-    pip install razorpay==1.4.3
+    pip install razorpay==2.0.1
     python repro.py
 """
 
