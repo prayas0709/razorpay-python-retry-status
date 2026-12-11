@@ -1,0 +1,238 @@
+--- a/razorpay/client.py
++++ b/razorpay/client.py
+@@ -1,5 +1,6 @@
+ import os
+ import json
++import logging
+ import requests
+ import warnings
+ import random
+@@ -32,6 +33,89 @@
+         UTILITY_CLASSES[name] = module.__dict__[name.capitalize()]
+ 
+ 
++# --- status-aware retry (patch) ---------------------------------------------
++
++RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
++IDEMPOTENT_METHODS = frozenset({"get", "head", "put", "delete"})
++IDEMPOTENCY_HEADERS = (
++    "x-razorpay-idempotency-key",
++    "x-refund-idempotency",
++    "idempotency-key",
++)
++log = logging.getLogger("razorpay.retry")
++
++
++def _header(headers, name):
++    for key, value in (headers or {}).items():
++        if key.lower() == name.lower():
++            return value
++    return None
++
++
++def _has_idempotency_key(headers):
++    return any(_header(headers, name) for name in IDEMPOTENCY_HEADERS)
++
++
++def _retry_after_seconds(response):
++    raw = _header(getattr(response, "headers", None), "Retry-After")
++    if raw is None:
++        return None
++    try:
++        return max(0.0, float(str(raw).strip()))
++    except (TypeError, ValueError):
++        return None
++
++
++def _body_text(response):
++    text = getattr(response, "text", None)
++    return text.strip() if isinstance(text, str) else ""
++
++
++def _safe_json(response, default=None):
++    try:
++        return response.json()
++    except Exception:
++        return default
++
++
++def _error_message(payload, response, status):
++    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
++        description = payload["error"].get("description")
++        code = payload["error"].get("code")
++        if description and code:
++            return "{} ({})".format(description, code)
++        if description:
++            return description
++    snippet = _body_text(response).replace("\n", " ")[:120]
++    reason = getattr(response, "reason", "") or ""
++    label = "HTTP {}{}".format(status, " " + reason if reason else "")
++    return "{}: {}".format(label, snippet) if snippet else label
++
++
++def _error_for(payload, response, status):
++    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
++        code = str(payload["error"].get("code") or "").upper()
++        message = _error_message(payload, response, status)
++        if code == "BAD_REQUEST_ERROR":
++            return BadRequestError(message)
++        if code == "GATEWAY_ERROR":
++            return GatewayError(message)
++        if code == "SERVER_ERROR":
++            return ServerError(message)
++    message = _error_message(payload, response, status)
++    if 400 <= status < 500:
++        return BadRequestError(message)
++    return ServerError(message)
++
++
++def _backoff(client, base_delay, retry_after):
++    if retry_after is not None:
++        return min(retry_after, client.max_delay)
++    jitter = random.uniform(-client.jitter, client.jitter)
++    return min(base_delay * (1 + jitter), client.max_delay)
++
++
++
+ class Client:
+     """Razorpay client class"""
+ 
+@@ -154,90 +238,68 @@
+         """
+         options = self._update_user_agent_header(options)
+ 
+-        # Determine authentication type
+         use_public_auth = options.pop('use_public_auth', False)
+         auth_to_use = self.auth
++        if use_public_auth and isinstance(self.auth, tuple) and len(self.auth) >= 1:
++            auth_to_use = (self.auth[0], '')
+ 
+-        if use_public_auth:
+-            # For public auth, use key_id only
+-            if self.auth and isinstance(self.auth, tuple) and len(self.auth) >= 1:
+-                auth_to_use = (self.auth[0], '')  # Use key_id only, empty key_secret
+-
+-        # Inject device mode header if provided
+         device_mode = options.pop('device_mode', None)
+         if device_mode is not None:
+-            if 'headers' not in options:
+-                options['headers'] = {}
+-            options['headers']['X-Razorpay-Device-Mode'] = device_mode
++            options.setdefault('headers', {})['X-Razorpay-Device-Mode'] = device_mode
++
++        retry_non_idempotent = options.pop(
++            'retry_non_idempotent', getattr(self, 'retry_non_idempotent', False))
++        sleep = options.pop('_sleep', getattr(self, '_sleep', time.sleep))
+ 
+         url = "{}{}".format(self.base_url, path)
+-        
+-        delay_seconds = self.initial_delay
+-        
+-        # If retry is not enabled, set max attempts to 1
+         max_attempts = self.max_retries if self.retry_enabled else 1
+-        
+-        for attempt in range(max_attempts):
++        repeatable = (method.lower() in IDEMPOTENT_METHODS
++                      or _has_idempotency_key(options.get('headers') or {})
++                      or retry_non_idempotent)
++
++        delay_seconds = self.initial_delay
++        attempt = 1
++        while True:
+             try:
+                 response = getattr(self.session, method)(url, auth=auth_to_use,
+                                                          verify=self.cert_path,
+                                                          **options)
+-                
+-                if ((response.status_code >= HTTP_STATUS_CODE.OK) and
+-                        (response.status_code < HTTP_STATUS_CODE.REDIRECT)):
+-                    return json.dumps({}) if(response.status_code==204) else response.json()
+-                else:
+-                    msg = ""
+-                    code = ""
+-                    json_response = response.json()
+-                    if 'error' in json_response:
+-                        if 'description' in json_response['error']:
+-                            msg = json_response['error']['description']
+-                        if 'code' in json_response['error']:
+-                            code = str(json_response['error']['code'])
+-
+-                    if str.upper(code) == ERROR_CODE.BAD_REQUEST_ERROR:
+-                        raise BadRequestError(msg)
+-                    elif str.upper(code) == ERROR_CODE.GATEWAY_ERROR:
+-                        raise GatewayError(msg)
+-                    elif str.upper(code) == ERROR_CODE.SERVER_ERROR: # nosemgrep : python.lang.maintainability.useless-ifelse.useless-if-body
+-                        raise ServerError(msg)
+-                    else:
+-                        raise ServerError(msg)
+-                        
+-            except requests.exceptions.ConnectionError as e:
+-                if self.retry_enabled and attempt < max_attempts - 1:  # Don't sleep on the last attempt
+-                    # Apply exponential backoff with jitter
+-                    jitter_value = random.uniform(-self.jitter, self.jitter)
+-                    jittered_delay = delay_seconds * (1 + jitter_value)
+-                    # Cap the delay at max_delay
+-                    actual_delay = min(jittered_delay, self.max_delay)
+-                    
+-                    print(f"ConnectionError: {e}. Retrying in {actual_delay:.2f} seconds... (Attempt {attempt + 1}/{max_attempts})")
+-                    time.sleep(actual_delay)
+-                    delay_seconds *= 2  # Exponential backoff for next attempt
+-                else:
+-                    print(f"Connection failed." + (f" Max retries ({max_attempts}) exceeded." if self.retry_enabled else ""))
+-                    raise
+-            except requests.exceptions.Timeout as e:
+-                if self.retry_enabled and attempt < max_attempts - 1:  # Don't sleep on the last attempt
+-                    # Apply exponential backoff with jitter
+-                    jitter_value = random.uniform(-self.jitter, self.jitter)
+-                    jittered_delay = delay_seconds * (1 + jitter_value)
+-                    # Cap the delay at max_delay
+-                    actual_delay = min(jittered_delay, self.max_delay)
+-                    
+-                    print(f"Timeout: {e}. Retrying in {actual_delay:.2f} seconds... (Attempt {attempt + 1}/{max_attempts})")
+-                    time.sleep(actual_delay)
+-                    delay_seconds *= 2  # Exponential backoff for next attempt
+-                else:
+-                    print(f"Request timed out." + (f" Max retries ({max_attempts}) exceeded." if self.retry_enabled else ""))
+-                    raise
+-            except requests.exceptions.RequestException as e:
+-                # For other request exceptions, don't retry
+-                print(f"Request error occurred: {e}")
++            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
++                if attempt < max_attempts and repeatable:
++                    actual_delay = _backoff(self, delay_seconds, None)
++                    log.warning("razorpay %s %s failed (%s); retry %d/%d in %.2fs",
++                                method.upper(), path, type(e).__name__, attempt,
++                                max_attempts - 1, actual_delay)
++                    sleep(actual_delay)
++                    delay_seconds *= 2
++                    attempt += 1
++                    continue
+                 raise
+ 
++            status = response.status_code
++
++            if (status >= HTTP_STATUS_CODE.OK) and (status < HTTP_STATUS_CODE.REDIRECT):
++                if status == 204:
++                    return json.dumps({})
++                payload = _safe_json(response, default=None)
++                if payload is None:
++                    raise ServerError("HTTP {} returned a non-JSON body".format(status))
++                return payload
++
++            payload = _safe_json(response, default=None)
++
++            if status in RETRYABLE_STATUS and attempt < max_attempts and repeatable:
++                actual_delay = _backoff(self, delay_seconds, _retry_after_seconds(response))
++                log.warning("razorpay %s %s returned HTTP %d; retry %d/%d in %.2fs",
++                            method.upper(), path, status, attempt, max_attempts - 1,
++                            actual_delay)
++                sleep(actual_delay)
++                delay_seconds *= 2
++                attempt += 1
++                continue
++
++            raise _error_for(payload, response, status)
++
+     def get(self, path, params, **options):
+         """
+         Parses GET request options and dispatches a request
